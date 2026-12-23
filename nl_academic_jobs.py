@@ -90,13 +90,15 @@ def first(item: dict, *keys, default=""):
 
 def fetch_keyword(keyword: str) -> list[dict]:
     url = f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/run-sync-get-dataset-items"
+    # proxyConfiguration gonderilmiyor: actor'un kendi varsayilani kullanilir.
     payload = {
         "searchQuery": keyword,
         "maxResults": MAX_RESULTS_PER_KEYWORD,
-        "proxyConfiguration": {"useApifyProxy": True},
     }
     r = requests.post(url, params={"token": APIFY_TOKEN}, json=payload, timeout=330)
-    r.raise_for_status()
+    if not r.ok:
+        # Apify'in hata govdesi asil nedeni soyler (yetersiz kredi, gecersiz girdi vb.)
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:500]}")
     return r.json()
 
 
@@ -112,7 +114,7 @@ def save_seen(seen: set) -> None:
 
 def matches_filters(job: dict) -> bool:
     text = json.dumps(job, ensure_ascii=False).lower()
-    title = str(first(job, "title", "name")).lower()
+    title = str(first(job, "jobTitle", "title", "name")).lower()
     if any(x in title for x in EXCLUDE):
         return False
     if FIELD_FILTER and not any(f.lower() in text for f in FIELD_FILTER):
@@ -121,11 +123,11 @@ def matches_filters(job: dict) -> bool:
 
 
 def format_job(job: dict) -> str:
-    title = first(job, "title", "name", default="(basliksiz)")
-    employer = first(job, "employer", "company", "organization", "institution")
-    deadline = first(job, "deadline", "closingDate", "applicationDeadline")
-    location = first(job, "location", "city")
-    link = first(job, "url", "link")
+    title = first(job, "jobTitle", "title", "name", default="(basliksiz)")
+    employer = first(job, "organisation", "employer", "company", "organization", "institution")
+    deadline = first(job, "endDate", "deadline", "closingDate", "applicationDeadline")
+    location = first(job, "city", "location")
+    link = first(job, "url", "applyUrl", "link")
     parts = [f"- **{title}**"]
     meta = " | ".join(
         str(x) for x in (employer, location, f"Son basvuru: {deadline}" if deadline else "") if x
@@ -169,7 +171,7 @@ def main() -> int:
             print(f"[uyari] '{kw}' alinamadi: {e}", file=sys.stderr)
             continue
         for job in jobs:
-            key = str(first(job, "url", "link", "id"))
+            key = str(first(job, "url", "applyUrl", "link", "jobId", "id"))
             if not key or key in seen or key in new_jobs:
                 continue
             if matches_filters(job):

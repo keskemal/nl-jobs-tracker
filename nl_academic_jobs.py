@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""
+Hollanda akademik ilan takibi (lecturer / assistant professor / universitair docent ...)
+
+GitHub Actions uzerinde gunluk calisacak sekilde hazirlandi (yerelde de calisir).
+
+Her calistirmada:
+  1. AcademicTransfer'dan her anahtar kelime icin ilanlari ceker
+  2. Daha once gordugun ilanlari eler (seen_jobs.json)
+  3. Yeni ilanlari e-posta ile gonderir ve new_jobs_latest.md dosyasina yazar
+
+Gizli bilgiler ortam degiskeninden okunur (GitHub'da: Settings > Secrets):
+  APIFY_TOKEN   (zorunlu)
+  SMTP_USER, SMTP_PASS, MAIL_TO   (e-posta icin; yoksa e-posta atlanir)
+  SMTP_HOST, SMTP_PORT            (opsiyonel, varsayilan Gmail SSL)
+Istege bagli ayarlar (GitHub'da: Settings > Variables):
+  KEYWORDS      virgulle ayrilmis liste, ornek: "assistant professor,lecturer"
+  FIELD_FILTER  virgulle ayrilmis liste, ornek: "economics,finance"
+"""
+
+import json
+import os
+import smtplib
+import sys
+from datetime import date
+from email.message import EmailMessage
+from pathlib import Path
+
+import requests
+
+# ----------------------------- AYARLAR -----------------------------------
+
+
+def env_list(name: str, default: list[str]) -> list[str]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+# "assistant professor" Hollanda'da cogu zaman "universitair docent (UD)" olarak ilan edilir.
+KEYWORDS = env_list(
+    "KEYWORDS",
+    [
+        "assistant professor",
+        "lecturer",
+        "senior lecturer",
+        "tenure track",
+        "universitair docent",
+        "universitair hoofddocent",
+    ],
+)
+
+# Alana gore daraltmak icin (bos = hepsi). Baslik/aciklamada gecmesi yeterli.
+FIELD_FILTER = env_list("FIELD_FILTER", [])
+
+# Baslikta gecerse atlanir
+EXCLUDE = ["phd position", "phd candidate", "postdoc", "post-doc", "student assistant", "internship"]
+
+MAX_RESULTS_PER_KEYWORD = int(os.environ.get("MAX_RESULTS_PER_KEYWORD", "100"))
+
+APIFY_ACTOR = "studio-amba~academictransfer-scraper"
+APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "")
+
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASS = os.environ.get("SMTP_PASS", "")
+MAIL_TO = os.environ.get("MAIL_TO", "")
+
+try:
+    BASE_DIR = Path(__file__).resolve().parent
+except NameError:  # Jupyter / Colab
+    BASE_DIR = Path.cwd()
+
+SEEN_FILE = BASE_DIR / "seen_jobs.json"
+LATEST_FILE = BASE_DIR / "new_jobs_latest.md"
+
+# -------------------------------------------------------------------------
+
+
+def first(item: dict, *keys, default=""):
+    """Scraper cikti alan adlari degisebilir; ilk dolu olani al."""
+    for k in keys:
+        v = item.get(k)
+        if v:
+            return v
+    return default
+
+
+def fetch_keyword(keyword: str) -> list[dict]:
+    url = f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/run-sync-get-dataset-items"
+    payload = {
+        "searchQuery": keyword,
+        "maxResults": MAX_RESULTS_PER_KEYWORD,
+        "proxyConfiguration": {"useApifyProxy": True},
+    }
+    r = requests.post(url, params={"token": APIFY_TOKEN}, json=payload, timeout=330)
+    r.raise_for_status()
+    return r.json()
+
+
+def load_seen() -> set:
+    if SEEN_FILE.exists():
+        return set(json.loads(SEEN_FILE.read_text(encoding="utf-8")))
+    return set()
+
+
+def save_seen(seen: set) -> None:
+    SEEN_FILE.write_text(json.dumps(sorted(seen), indent=1), encoding="utf-8")
+
+
+def matches_filters(job: dict) -> bool:
+    text = json.dumps(job, ensure_ascii=False).lower()
+    title = str(first(job, "title", "name")).lower()
+    if any(x in title for x in EXCLUDE):
+        return False
+    if FIELD_FILTER and not any(f.lower() in text for f in FIELD_FILTER):
+        return False
+    return True
+
+
+def format_job(job: dict) -> str:
+    title = first(job, "title", "name", default="(basliksiz)")
+    employer = first(job, "employer", "company", "organization", "institution")
+    deadline = first(job, "deadline", "closingDate", "applicationDeadline")
+    location = first(job, "location", "city")
+    link = first(job, "url", "link")
+    parts = [f"- **{title}**"]
+    meta = " | ".join(
+        str(x) for x in (employer, location, f"Son basvuru: {deadline}" if deadline else "") if x
+    )
+    if meta:
+        parts.append(f"  {meta}")
+    parts.append(f"  {link}")
+    return "\n".join(parts)
+
+
+def mail_configured() -> bool:
+    return bool(SMTP_USER and SMTP_PASS and MAIL_TO)
+
+
+def send_mail(subject: str, body: str) -> None:
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = SMTP_USER
+    msg["To"] = MAIL_TO
+    msg.set_content(body)
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=60) as s:
+        s.login(SMTP_USER, SMTP_PASS)
+        s.send_message(msg)
+
+
+def main() -> int:
+    if not APIFY_TOKEN:
+        print("APIFY_TOKEN ayarlanmamis (GitHub: Settings > Secrets and variables > Actions).", file=sys.stderr)
+        return 1
+
+    seen = load_seen()
+    first_run = not seen
+    new_jobs: dict[str, dict] = {}
+    failures = 0
+
+    for kw in KEYWORDS:
+        try:
+            jobs = fetch_keyword(kw)
+        except Exception as e:  # bir kelime hata verirse digerlerine devam et
+            failures += 1
+            print(f"[uyari] '{kw}' alinamadi: {e}", file=sys.stderr)
+            continue
+        for job in jobs:
+            key = str(first(job, "url", "link", "id"))
+            if not key or key in seen or key in new_jobs:
+                continue
+            if matches_filters(job):
+                new_jobs[key] = job
+
+    if failures == len(KEYWORDS):
+        print("Hicbir anahtar kelime alinamadi; durum dosyasi degistirilmedi.", file=sys.stderr)
+        return 1
+
+    today = date.today().isoformat()
+    if not new_jobs:
+        print(f"{today}: yeni ilan yok.")
+        return 0
+
+    header = f"# Hollanda akademik ilanlar - {today} ({len(new_jobs)} yeni)\n"
+    if first_run:
+        header += "\n_Ilk calistirma: su an acik olan tum eslesen ilanlar listelendi._\n"
+    body = header + "\n" + "\n".join(format_job(j) for j in new_jobs.values()) + "\n"
+
+    LATEST_FILE.write_text(body, encoding="utf-8")
+    print(body)
+
+    # E-posta GITMEDEN ilanlari "goruldu" olarak isaretleme: gonderim basarisiz olursa
+    # ilanlar ertesi gun tekrar denenir.
+    if mail_configured():
+        send_mail(f"NL akademik ilanlar: {len(new_jobs)} yeni ({today})", body)
+        print("E-posta gonderildi.")
+    else:
+        print("E-posta ayarlari yok; sadece Actions ozetine/dosyaya yazildi.")
+
+    seen.update(new_jobs.keys())
+    save_seen(seen)
+    return 0
+
+
+if __name__ == "__main__":
+    code = main()
+    if "ipykernel" not in sys.modules and "google.colab" not in sys.modules:
+        sys.exit(code)

@@ -57,7 +57,14 @@ FIELD_FILTER = env_list("FIELD_FILTER", [])
 # Baslikta gecerse atlanir
 EXCLUDE = ["phd position", "phd candidate", "postdoc", "post-doc", "student assistant", "internship"]
 
-MAX_RESULTS_PER_KEYWORD = int(os.environ.get("MAX_RESULTS_PER_KEYWORD", "100"))
+# Maliyet: actor ~1.20 USD / 1000 ilan. Gunde tek istek, en yeni FETCH_LIMIT ilan.
+# 80 ilan ~ 0.10 USD/gun ~ 3 USD/ay. Ilk calismada mevcut acik ilanlari yakalamak icin
+# FIRST_RUN_LIMIT kadar (tek seferlik ~0.5 USD) cekilir.
+FETCH_LIMIT = int(os.environ.get("FETCH_LIMIT", "80"))
+FIRST_RUN_LIMIT = int(os.environ.get("FIRST_RUN_LIMIT", "400"))
+# Tek calistirma icin Apify'a bildirilen en yuksek ucret (USD). Bu verilmezse Apify en kotu
+# senaryoyu varsayip "not-enough-usage-to-run-paid-actor" (402) hatasi verebiliyor.
+MAX_CHARGE_USD = float(os.environ.get("MAX_CHARGE_USD", "1.0"))
 
 APIFY_ACTOR = "studio-amba~academictransfer-scraper"
 APIFY_TOKEN = os.environ.get("APIFY_TOKEN", "")
@@ -88,14 +95,16 @@ def first(item: dict, *keys, default=""):
     return default
 
 
-def fetch_keyword(keyword: str) -> list[dict]:
+def fetch_latest(limit: int) -> list[dict]:
+    """En yeni `limit` ilani tum alanlardan ceker (searchQuery bos = hepsi)."""
     url = f"https://api.apify.com/v2/acts/{APIFY_ACTOR}/run-sync-get-dataset-items"
     # proxyConfiguration gonderilmiyor: actor'un kendi varsayilani kullanilir.
     payload = {
-        "searchQuery": keyword,
-        "maxResults": MAX_RESULTS_PER_KEYWORD,
+        "searchQuery": "",
+        "maxResults": limit,
     }
-    r = requests.post(url, params={"token": APIFY_TOKEN}, json=payload, timeout=330)
+    params = {"token": APIFY_TOKEN, "maxTotalChargeUsd": MAX_CHARGE_USD}
+    r = requests.post(url, params=params, json=payload, timeout=330)
     if not r.ok:
         # Apify'in hata govdesi asil nedeni soyler (yetersiz kredi, gecersiz girdi vb.)
         raise RuntimeError(f"HTTP {r.status_code}: {r.text[:500]}")
@@ -115,6 +124,8 @@ def save_seen(seen: set) -> None:
 def matches_filters(job: dict) -> bool:
     text = json.dumps(job, ensure_ascii=False).lower()
     title = str(first(job, "jobTitle", "title", "name")).lower()
+    if not any(k.lower() in title for k in KEYWORDS):
+        return False
     if any(x in title for x in EXCLUDE):
         return False
     if FIELD_FILTER and not any(f.lower() in text for f in FIELD_FILTER):
@@ -158,32 +169,31 @@ def main() -> int:
         print("APIFY_TOKEN ayarlanmamis (GitHub: Settings > Secrets and variables > Actions).", file=sys.stderr)
         return 1
 
+    first_run = not SEEN_FILE.exists()
     seen = load_seen()
-    first_run = not seen
     new_jobs: dict[str, dict] = {}
-    failures = 0
 
-    for kw in KEYWORDS:
-        try:
-            jobs = fetch_keyword(kw)
-        except Exception as e:  # bir kelime hata verirse digerlerine devam et
-            failures += 1
-            print(f"[uyari] '{kw}' alinamadi: {e}", file=sys.stderr)
-            continue
-        for job in jobs:
-            key = str(first(job, "url", "applyUrl", "link", "jobId", "id"))
-            if not key or key in seen or key in new_jobs:
-                continue
-            if matches_filters(job):
-                new_jobs[key] = job
-
-    if failures == len(KEYWORDS):
-        print("Hicbir anahtar kelime alinamadi; durum dosyasi degistirilmedi.", file=sys.stderr)
+    limit = FIRST_RUN_LIMIT if first_run else FETCH_LIMIT
+    try:
+        jobs = fetch_latest(limit)
+    except Exception as e:
+        print(f"[uyari] Ilanlar alinamadi: {e}", file=sys.stderr)
         return 1
+    print(f"{len(jobs)} ilan alindi (limit {limit}).")
+
+    for job in jobs:
+        key = str(first(job, "url", "applyUrl", "link", "jobId", "id"))
+        if not key or key in seen or key in new_jobs:
+            continue
+        if matches_filters(job):
+            new_jobs[key] = job
 
     today = date.today().isoformat()
     if not new_jobs:
         print(f"{today}: yeni ilan yok.")
+        # Ilk calisma bos cikarsa bile dosyayi olustur; yoksa her gun buyuk (pahali) ilk-calisma
+        # sorgusu tekrarlanir.
+        save_seen(seen)
         return 0
 
     header = f"# Hollanda akademik ilanlar - {today} ({len(new_jobs)} yeni)\n"
